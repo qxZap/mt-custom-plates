@@ -135,7 +135,7 @@ static uintptr_t loadAsset(const wchar_t* path) {
     api->process_event(systemCDO, fLoad, c);
     uintptr_t out = 0;
     memcpy(&out, c + got, 8);
-    return out;
+    return rooted(out);
 }
 
 static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o}; }
@@ -1007,6 +1007,7 @@ static DWORD WINAPI run(LPVOID) {
     std::vector<uintptr_t> screenClasses;
     CloseHandle(CreateThread(nullptr, 0, pump, nullptr, 0, nullptr));
     for (int beat = 0;; beat++) {
+        if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         {
             std::vector<Ref> got;
             { std::lock_guard<std::mutex> g(builtLock); got.swap(built); }
