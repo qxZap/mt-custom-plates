@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "qx_panel.hpp"
 
 using namespace mt;
 
@@ -640,6 +641,152 @@ static void closeRows() {
     panel.open = false;
 }
 
+// ---- our own panel (12-22), opened by the same menu button: the plate drawn live, typed text, colours to click ----
+// [Plate] Panel=0 (or no panel in the paks): the rows in the game's own menu.
+static qx::Panel pn;
+static uintptr_t pnPlate, pnEntry;
+static qx::Choice pnTemplate;
+static std::wstring wordsOf(const Look& k) {
+    std::wstring w;
+    for (int i = 0; i < 9; i++) w += ALPHABET[k.v[R_CHAR + i]];
+    while (!w.empty() && w.back() == L' ') w.pop_back();
+    return w;
+}
+// wear(), flat: the plate fitted to this car (or a usual one), its middle at the canvas's middle.
+static void plateDraw(const Look& k, uintptr_t vehicle) {
+    double hx = 23, hz = REFERENCE_HALF_HEIGHT;
+    for (auto& e : plates) if (e.second.half[0] > 0 && alive(e.second.actor) && carOf(e.first) == vehicle) { hx = e.second.half[0]; hz = e.second.half[2]; break; }
+    double px = (std::min)(520 / (2 * hx), 150 / (2 * hz));
+    auto rect = [&](const char* n, double x, double z, double w, double h, unsigned hex) {
+        uintptr_t i = qx::part(pnPlate, n), s = i ? get<uintptr_t>(i + qx::oSlot) : 0;
+        if (!s) return;
+        qx::XY at{x * px, -z * px}, size{w * px, h * px};
+        float t[4]; qx::rgb(hex, t);
+        api->process_event(s, qx::fnPlace, &at); api->process_event(s, qx::fnBox, &size); api->process_event(i, qx::fnImage, t);
+    };
+    int border = k.v[R_BORDER], band = k.v[R_BAND];
+    unsigned back = PALETTE[k.v[R_PLATE]].rgb;
+    double ix = hx - BORDER, iz = hz - BORDER;
+    rect("Edge", 0, 0, 2 * hx, 2 * hz, border ? PALETTE[border - 1].rgb : back);
+    rect("Blank", 0, 0, 2 * ix, 2 * iz, back);
+    qx::show(qx::part(pnPlate, "Band"), band != 0);
+    if (band && k.v[R_WHERE] == 0) rect("Band", -(ix - BAND_WIDE / 2), 0, BAND_WIDE, 2 * iz, PALETTE[band - 1].rgb);
+    else if (band) rect("Band", 0, (k.v[R_WHERE] == 1 ? 1 : -1) * (iz - BAND_HIGH / 2), 2 * ix, BAND_HIGH, PALETTE[band - 1].rgb);
+    uintptr_t w = qx::part(pnPlate, "Words"), s = w ? get<uintptr_t>(w + qx::oSlot) : 0;
+    if (!s) return;
+    static std::wstring said; static uintptr_t saidOn;
+    if (said != wordsOf(k) || saidOn != w) { said = wordsOf(k); saidOn = w; qx::text(w, said.empty() ? L" " : said.c_str()); }
+    unsigned char ink[0x20] = {0}; float t[4]; qx::rgb(PALETTE[k.v[R_INK]].rgb, t); memcpy(ink, t, sizeof t);  // an FSlateColor: the colour, then "use it"
+    api->process_event(w, qx::fnInk, ink);
+    // drawn at 72 pt, a line 113 units high: scaled to the text's world size
+    double grow = number(k, R_SIZE) * hz / REFERENCE_HALF_HEIGHT * px / 113;
+    qx::XY at{number(k, R_ACROSS) * px, -number(k, R_UP) * px}, size{grow, grow * number(k, R_TALL)};
+    api->process_event(s, qx::fnPlace, &at); api->process_event(w, qx::fnGrow, &size);
+}
+static void plateSay(qx::Row& r, const Look& k) {
+    wchar_t x[32]; double v = number(k, r.id);
+    swprintf_s(x, r.id == R_SIZE ? L"%.1f cm" : r.id == R_TALL ? L"x%.2f" : L"%+.1f cm", v);
+    r.say(x);
+}
+static void plateShow(const Look& k, uintptr_t vehicle) {
+    pnTemplate.set(k.v[R_TEMPLATE]);
+    for (auto& c : pn.card) {
+        for (auto& r : c.row) { r.set(k.v[r.id]); plateSay(r, k); }
+        for (auto& o : c.choice) o.set(k.v[o.id]);
+        for (auto& s : c.swatch) {
+            int v = k.v[s.id], colour = s.none ? v - 1 : v;
+            if (s.id == R_LAMPCOLOR && darkLamp(colour)) colour = 0;  // shines white
+            s.set(colour + 1, colour < 0 ? L"None" : PALETTE[colour].name);
+        }
+    }
+    plateDraw(k, vehicle);
+}
+static void typeWords(const Look& k) {
+    unsigned char p[0x60] = {0}; std::wstring w = wordsOf(k); FStr s = str(w.c_str());
+    memcpy(p + pTextIn, &s, sizeof s);
+    api->process_event(textCDO, fToText, p);
+    api->process_event(pnEntry, qx::fnType, p + pTextRet);
+}
+// What is in the text box, as a plate can show it.
+// shortcut: each read leaves the game's copy of the string behind (some 20 bytes, 7 times a second, only while the panel is open).
+static bool readWords(Look& k) {
+    static int in = off(qx::fnFromText, "InText"), ret = off(qx::fnFromText, "ReturnValue");
+    unsigned char g[0x40] = {0}, p[0x60] = {0};
+    api->process_event(pnEntry, qx::fnTyped, g);
+    if (in < 0 || ret <= in || ret - in > 0x20) return false;
+    memcpy(p + in, g, ret - in);
+    api->process_event(textCDO, qx::fnFromText, p);
+    struct { const wchar_t* d; int num, max; } got; memcpy(&got, p + ret, sizeof got);
+    int c[9] = {0}, n = 0;
+    for (int i = 0; got.d && i < got.num && i < 64 && n < 9; i++) {
+        const wchar_t* at = got.d[i] ? wcschr(ALPHABET, towupper(got.d[i])) : nullptr;
+        if (at) c[n++] = (int)(at - ALPHABET);
+    }
+    if (!memcmp(c, k.v + R_CHAR, sizeof c)) return false;
+    memcpy(k.v + R_CHAR, c, sizeof c);
+    return true;
+}
+static void plateClose() { if (pn.w) pn.close(alive(panel.screen)); pnPlate = pnEntry = 0; }
+static bool plateOpen(uintptr_t screen, uintptr_t box, const Look& k, uintptr_t vehicle) {
+    const wchar_t *ini = L"custom_plates.ini", *sec = L"Plate";
+    if (!iniInt(ini, sec, L"Panel", 1) || !qx::load(loadAsset)) return false;
+    if (!pn.open(screen, L"License Plate", qx::carName(vehicle).c_str(), qx::Panel::where(ini, sec))) return false;
+    uintptr_t top = qx::part(pn.w, "Top");
+    pnPlate = qx::make(screen, qx::cPlate); pnEntry = qx::part(pnPlate, "Entry");
+    if (!top || !pnEntry) { plateClose(); MT_LOG("panel: the plate could not be made -- the menu rows are used"); return false; }
+    qx::add(top, pnPlate);
+    std::vector<const wchar_t*> names; for (auto& t : TEMPLATES) names.push_back(t.name);
+    pnTemplate = pn.makeChoice(top, R_TEMPLATE, L"Template", names);
+    std::vector<unsigned> colours; for (auto& c : PALETTE) colours.push_back(c.rgb);
+    if (qx::Card* c = pn.addBox(L"Colours", 406)) {
+        c->swatch.push_back(pn.makeSwatches(c->rows, R_INK, L"Text", colours, false));
+        c->swatch.push_back(pn.makeSwatches(c->rows, R_PLATE, L"Plate", colours, false));
+        c->swatch.push_back(pn.makeSwatches(c->rows, R_BORDER, L"Border", colours, true));
+        c->swatch.push_back(pn.makeSwatches(c->rows, R_BAND, L"Band", colours, true));
+        c->choice.push_back(pn.makeChoice(c->rows, R_WHERE, L"Band position", {WHERE[0], WHERE[1], WHERE[2]}));
+    }
+    if (qx::Card* c = pn.addBox(L"Text & light", 406)) {
+        static const struct { int row; const wchar_t* label; } NUM[] = {{R_SIZE, L"Size"}, {R_TALL, L"Height"}, {R_ACROSS, L"Sideways"}, {R_UP, L"Up"}};
+        for (auto& r : NUM) pn.addRow(*c, r.row, r.label, ROWS[r.row].top, k.v[r.row]);
+        c->choice.push_back(pn.makeChoice(c->rows, R_LAMP, L"Light", {LAMP[0], LAMP[1], LAMP[2]}));
+        qx::Swatches s = pn.makeSwatches(c->rows, R_LAMPCOLOR, L"Light colour", colours, false);
+        for (int i = 0; i <= COLORS; i++) if (darkLamp(i)) qx::show(s.cell[i + 1], false);  // a lamp does not shine black
+        c->swatch.push_back(s);
+    }
+    if (pn.card.size() < 2) { plateClose(); MT_LOG("panel: a card could not be made -- the menu rows are used"); return false; }
+    // no "Reset all" here (the user, 12-22): a plate is changed bit by bit
+    typeWords(k); plateShow(k, vehicle);
+    pn.hideMenu(box);
+    pn.put();
+    MT_LOG("panel: open");
+    return true;
+}
+static void plateTick(uintptr_t vehicle, Look& k, DWORD now) {
+    if (!pn.tick()) { plateClose(); return; }
+    pn.remember(L"custom_plates.ini", L"Plate");
+    static DWORD readAt; static bool typing;
+    if ((int)(now - readAt) >= 0) {
+        readAt = now + 150;
+        if (readWords(k)) { panel.dirty = now; plateDraw(k, vehicle); }
+        bool in = flag(pnEntry, qx::fnFocusIn);
+        if (typing && !in) typeWords(k);  // left: shown as the plate has it
+        typing = in;
+    }
+    if (int h = pnTemplate.hit(); h >= 0) { k.v[R_TEMPLATE] = h; applyTemplate(k); panel.dirty = now; plateShow(k, vehicle); }  // it picks the colours, which can then be changed
+    for (auto& c : pn.card) {
+        for (auto& r : c.row) {
+            r.buttons(now, base.v[r.id]);
+            int v = r.pos();
+            if (v == k.v[r.id]) continue;
+            k.v[r.id] = v; panel.dirty = now; plateSay(r, k); plateDraw(k, vehicle);
+        }
+        bool hit = false;
+        for (auto& o : c.choice) if (int h = o.hit(); h >= 0) { k.v[o.id] = h; hit = true; }
+        for (auto& s : c.swatch) if (int h = s.hit(); h >= 0) { k.v[s.id] = s.none ? h : h - 1; hit = true; }
+        if (hit) { panel.dirty = now; plateShow(k, vehicle); }
+    }
+}
+
 static void tickPanel(DWORD now) {
     if (panel.dirty && now - panel.dirty > 800) { saveLook(panel.id, lookOf(panel.id)); panel.dirty = 0; }
     uintptr_t screen = 0, box = 0;
@@ -650,6 +797,7 @@ static void tickPanel(DWORD now) {
     }
     if (!screen) {
         if (panel.open && alive(panel.screen)) closeRows();
+        plateClose();
         editing = 0;
         return;
     }
@@ -657,13 +805,19 @@ static void tickPanel(DWORD now) {
     int64_t id = vehicle && oId >= 0 ? get<long long>(vehicle + oId) : 0;
     if (id <= 0) return;
     if (panel.screen.ptr != screen) {
+        plateClose();
         if (panel.dirty) saveLook(panel.id, lookOf(panel.id));
         if (panel.open && alive(panel.screen)) closeRows();  // else they stay on the old screen beside new ones
         panel = {};
         panel.screen = refOf(screen);
     }
     Look& k = lookOf(id);
-    if (panel.open) editing = vehicle;
+    if (panel.open || pn.w) editing = vehicle;
+    if (pn.w) {
+        if (panel.id != id) { if (panel.dirty) { saveLook(panel.id, lookOf(panel.id)); panel.dirty = 0; } plateClose(); return; }  // another car on the same screen
+        plateTick(vehicle, k, now);
+        return;
+    }
     if (panel.open) {
         if (childIndex(box, panel.rows[0].widget) < 0) {  // the game rebuilt the list and our rows with it
             panel.open = false; panel.button = 0; panel.hidden.clear();
@@ -719,7 +873,7 @@ static void tickPanel(DWORD now) {
                 if (block) setText(block, L"License Plate");
             }
         }
-        if (clicked(panel.inner, panel.buttonHeld)) { panel.id = id; openRows(screen, box, k); }
+        if (clicked(panel.inner, panel.buttonHeld)) { panel.id = id; if (!plateOpen(screen, box, k, vehicle)) openRows(screen, box, k); }
         return;
     }
     struct { int index; uintptr_t ret; } first = {0, 0};
@@ -857,7 +1011,7 @@ static DWORD WINAPI pump(LPVOID) {
     for (int beat = 1;; beat++) {
         
         if (api->game_thread_ready() && !InterlockedCompareExchange(&queued, 1, 0)) api->run_on_game_thread(tick, nullptr);
-        Sleep(33);
+        Sleep(pn.w ? 10 : 33);  // dragging the panel follows the mouse
     }
 }
 
