@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "warm_load.hpp"
 #include "qx_panel.hpp"
 
 using namespace mt;
@@ -321,6 +322,8 @@ static void dress(Plate& p) {
     uintptr_t mesh = own.ret ? get<uintptr_t>(own.ret + oStaticMesh) : 0;
     if (!mesh) return;  // spawned a moment ago: the next pass tries again
     // Asked for each plate: with no plate fitted nothing holds it, and a kept pointer would go stale.
+    static Warm w;
+    if (!warm(w, p.actor.ptr, {L"/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"})) return;  // the next pass
     cubeMaterial = loadAsset(L"/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial");
     if (!cubeMaterial) return;
     double low[3], high[3];
