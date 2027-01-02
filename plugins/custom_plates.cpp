@@ -1156,7 +1156,7 @@ static DWORD WINAPI run(LPVOID) {
     MT_LOG("plate menu %s (screen %d child %d row %d spin %d button %d text %d)", canTune ? "ready" : "OFF -- a piece of the Tuning screen is missing",
            cScreen != 0, cChild != 0, cRowBase != 0, cSpinRow != 0, cButtonBase != 0, cTextBlock != 0);
     static const char* kConstruct[] = {"Construct"};
-    if (canTune) { gScreenClass = cScreen; MT_LOG("garage screen watch %s", api->watch_functions(kConstruct, 1, onBuilt, nullptr) ? "on" : "OFF -- scans only"); }
+    if (canTune) { gScreenClass = cScreen; const bool watch = api->watch_functions(kConstruct, 1, onBuilt, nullptr) != 0; MT_LOG("garage screen watch %s", watch ? "on" : "OFF -- scans only"); }
 
     std::unordered_map<uintptr_t, bool> plateClass;  // a name test per class, not per object
     // The game builds a new garage screen each time the menu opens. Between the full scans a quick
